@@ -1,0 +1,42 @@
+# Builds the HRIS image for the dev environment on AWS. A run started by hand on
+# main also publishes it; the server picks it up.
+name: aws-dev
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [infra/aws-dev]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t kritly-hris .
+      - name: Migrations, the dev seed and the login page
+        run: |
+          docker network create t
+          docker run -d --name pg --network t -e POSTGRES_PASSWORD=x -e POSTGRES_DB=hris postgres:15-alpine
+          timeout 60 sh -c 'until docker exec pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done'
+          url='postgresql://postgres:x@pg:5432/hris?schema=hris'
+          docker run --rm --network t -e DATABASE_URL="$url" kritly-hris npx prisma migrate deploy
+          seed() { docker run --rm --network t -e DATABASE_URL="$url" -e HRIS_DEV_EMAIL=a@example.com -e HRIS_DEV_PASSWORD=not-a-secret kritly-hris node_modules/.bin/tsx src/seedDev.ts; }
+          seed | grep 'Created the dev admin'
+          seed | grep 'nothing to do'
+          docker run -d --name hris --network t -p 3000:3000 -e NODE_ENV=production -e PORT=3000 -e DATABASE_URL="$url" kritly-hris
+          timeout 60 sh -c 'until curl -fsS localhost:3000/login > /dev/null; do sleep 2; done' || { docker logs hris; exit 1; }
+      - if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEV_ROLE }}
+          aws-region: eu-west-1
+      - if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: |
+          image='${{ vars.AWS_DEV_IMAGE }}'
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${image%%/*}"
+          for tag in dev "$GITHUB_SHA"; do docker tag kritly-hris "$image:$tag" && docker push "$image:$tag"; done

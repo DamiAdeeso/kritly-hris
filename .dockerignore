@@ -1,0 +1,11 @@
+.git
+.github
+node_modules
+data
+dist
+src/generated
+scripts
+**/.env
+**/.env.*
+*.log
+*.sqlite*
