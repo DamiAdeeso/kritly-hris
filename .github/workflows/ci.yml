@@ -32,6 +32,11 @@ jobs:
       - run: npm run typecheck
       # Every test file: in sh, the package script's src/**/*.test.ts reaches one folder deep only.
       - name: Tests
+        # No test queries a database, but the services they import load db.ts,
+        # which refuses to start without an address. Prisma connects only on the
+        # first query, so this one is never used.
+        env:
+          DATABASE_URL: postgresql://unused@127.0.0.1:1/unused
         run: npx tsx --test $(find src -name '*.test.ts' | sort)
 
   dev-image:
