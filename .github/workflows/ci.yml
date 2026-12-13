@@ -1,0 +1,71 @@
+# Every pull request into dev or main, and every push to them: type-check and
+# test. A push to dev that passes also builds the HRIS image, checks it boots
+# (migrations, the dev seed, the login page), and publishes it; the dev server
+# deploys it by itself.
+name: ci
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+
+# A newer push to a pull request replaces its running checks; dev and main run every push.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run typecheck
+      # Every test file: in sh, the package script's src/**/*.test.ts reaches one folder deep only.
+      - name: Tests
+        run: npx tsx --test $(find src -name '*.test.ts' | sort)
+
+  dev-image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # short-lived AWS credentials, no stored keys
+    env:
+      # terraform output (API repository, infra/aws-dev): github_roles.hris and images.hris.
+      AWS_ROLE: arn:aws:iam::776117903015:role/kritly-dev-push-hris
+      IMAGE: 776117903015.dkr.ecr.eu-west-1.amazonaws.com/kritly/hris
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t kritly-hris .
+      - name: Migrations, the dev seed and the login page
+        run: |
+          docker network create t
+          docker run -d --name pg --network t -e POSTGRES_PASSWORD=x -e POSTGRES_DB=hris postgres:15-alpine
+          timeout 60 sh -c 'until docker exec pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done'
+          url='postgresql://postgres:x@pg:5432/hris?schema=hris'
+          docker run --rm --network t -e DATABASE_URL="$url" kritly-hris npx prisma migrate deploy
+          seed() { docker run --rm --network t -e DATABASE_URL="$url" -e HRIS_DEV_EMAIL=a@example.com -e HRIS_DEV_PASSWORD=not-a-secret kritly-hris node_modules/.bin/tsx src/seedDev.ts; }
+          seed | grep 'Created the dev admin'
+          seed | grep 'nothing to do'
+          docker run -d --name hris --network t -p 3000:3000 -e NODE_ENV=production -e PORT=3000 -e DATABASE_URL="$url" kritly-hris
+          timeout 60 sh -c 'until curl -fsS localhost:3000/login > /dev/null; do sleep 2; done' || { docker logs hris; exit 1; }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE }}
+          aws-region: eu-west-1
+      - name: Publish
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${IMAGE%%/*}"
+          for tag in dev "$GITHUB_SHA"; do docker tag kritly-hris "$IMAGE:$tag" && docker push -q "$IMAGE:$tag"; done
