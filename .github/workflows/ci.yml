@@ -9,6 +9,7 @@ on:
     branches: [dev, main]
   push:
     branches: [dev, main]
+  workflow_dispatch: # Actions tab, Run workflow: on dev it also publishes
 
 # A newer push to a pull request replaces its running checks; dev and main run every push.
 concurrency:
@@ -40,7 +41,7 @@ jobs:
         run: npx tsx --test $(find src -name '*.test.ts' | sort)
 
   dev-image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
     needs: checks
     runs-on: ubuntu-latest
     timeout-minutes: 20
