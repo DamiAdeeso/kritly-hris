@@ -1,7 +1,7 @@
 # Every pull request into dev or main, and every push to them: type-check and
 # test. A push to dev that passes also builds the HRIS image, checks it boots
-# (migrations, the dev seed, the login page), and publishes it; the dev server
-# deploys it by itself.
+# (migrations, the dev seed, the login page), publishes it, and deploys it to
+# the dev server (dev-deploy).
 name: ci
 
 on:
@@ -75,3 +75,46 @@ jobs:
         run: |
           aws ecr get-login-password | docker login --username AWS --password-stdin "${IMAGE%%/*}"
           for tag in dev "$GITHUB_SHA"; do docker tag kritly-hris "$IMAGE:$tag" && docker push -q "$IMAGE:$tag"; done
+
+  # The dev server takes this commit's image through AWS Systems Manager: no SSH,
+  # and nothing on the server listens for it. The stack files come from the API
+  # repository; deploy.sh there keeps one deploy at a time, and switches back by
+  # itself when the new container does not become healthy (this job then fails).
+  dev-deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
+    needs: dev-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # A newer push waits for this deploy rather than cutting it off halfway.
+    concurrency:
+      group: dev-deploy
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+    env:
+      AWS_ROLE: arn:aws:iam::776117903015:role/kritly-dev-push-hris
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE }}
+          aws-region: eu-west-1
+      - name: Deploy on the server
+        run: |
+          node=$(aws ssm describe-instance-information --filters Key=tag:kritly-node,Values=dev \
+            --query 'InstanceInformationList[0].InstanceId' --output text)
+          case "$node" in mi-*) ;; *) echo 'The dev server is not registered with Systems Manager.'; exit 1 ;; esac
+          script="export HOME=/root; cd /opt/kritly && ./deploy.sh --hris $GITHUB_SHA"
+          id=$(aws ssm send-command --instance-ids "$node" --document-name AWS-RunShellScript \
+            --comment "hris ${GITHUB_SHA::7}" --timeout-seconds 600 \
+            --parameters "$(jq -cn --arg s "$script" '{commands: [$s], executionTimeout: ["1500"]}')" \
+            --query Command.CommandId --output text)
+          echo "Command $id on $node"
+          while :; do
+            sleep 10
+            status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$node" --query Status --output text 2>/dev/null || echo Pending)
+            case "$status" in Pending | InProgress | Delayed) ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$id" --instance-id "$node" --query StandardOutputContent --output text
+          aws ssm get-command-invocation --command-id "$id" --instance-id "$node" --query StandardErrorContent --output text >&2
+          echo "Deploy: $status"
+          [ "$status" = Success ]
